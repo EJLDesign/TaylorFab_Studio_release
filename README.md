@@ -23,6 +23,10 @@ The installer will:
 
 No admin rights required.
 
+## Updating
+
+Once installed, the plugin updates itself: it checks for a newer release on its own, shows a red dot on the palette's key button when one exists, and the key button's window has an **Update** button that downloads the release, closes AutoCAD (with its save prompts), installs, and starts AutoCAD again with your drawings reopened. The one-liner above still works and does the same thing by hand.
+
 ## Manual Install
 
 The installer is strongly recommended (it writes the version-gated bundle manifest). If installing by hand:

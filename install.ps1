@@ -17,10 +17,29 @@
     plugin is loaded, and it never touches the previous install until the new
     one has been downloaded, validated and staged in full (a failure at any
     point leaves the previous version in place).
+
+    Unattended mode (-Unattended) is how the plugin's own Update button runs
+    this script: the plugin has already downloaded and checked the release zip
+    (-ZipPath) and written a request file (-UpdateRequest: the AutoCAD process
+    to wait for, the executable and arguments to start again, the drawings to
+    reopen). The script waits for that AutoCAD to close, installs, records its
+    result in the request file and starts AutoCAD again. No prompts, except a
+    key press to read an error. Run with no parameters it behaves as before.
+.PARAMETER Unattended
+    No prompts; wait for AutoCAD instead of refusing; start AutoCAD again at the end.
+.PARAMETER ZipPath
+    An already-downloaded release zip to install instead of fetching the latest release.
+.PARAMETER UpdateRequest
+    The plugin's request file (key=value): Pid, Exe, Args, Tag, Drawings, RequestedUtc.
 .NOTES
     Run with: iex (irm https://raw.githubusercontent.com/EJLDesign/TaylorFab_Studio_release/main/install.ps1)
     Or: .\install.ps1
 #>
+param(
+    [switch]$Unattended,
+    [string]$ZipPath,
+    [string]$UpdateRequest
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -28,6 +47,14 @@ trap {
     Write-Host ""
     Write-Host "  ERROR: $_" -ForegroundColor Red
     Write-Host ""
+    if ($Unattended) {
+        Write-UpdateResult 'failed' "$_"
+        Write-Host "  The previous version is still installed. Press any key to start AutoCAD again..." -ForegroundColor Gray
+        $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+        try { Stop-Transcript | Out-Null } catch { }
+        Restart-AutoCAD
+        exit 1
+    }
     Write-Host "  Press any key to exit..." -ForegroundColor Gray
     $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
     exit 1
@@ -43,6 +70,104 @@ $ContentsDir = Join-Path $BundleDir "Contents"
 # never double-loads the old and new plugin side by side.
 $LegacyPluginName = "BMFrameGenCAD"
 $LegacyBundleDir  = Join-Path $env:APPDATA "Autodesk\ApplicationPlugins\BMFrameGenCAD.bundle"
+
+# -- Unattended mode (the plugin's one-click update) ---------------------------
+# Defined before anything that can fail, because the trap above calls them.
+$Request = $null
+
+# The request file is key=value, one per line.
+function Read-UpdateRequest([string]$path) {
+    $r = @{}
+    foreach ($line in Get-Content $path -ErrorAction Stop) {
+        $i = $line.IndexOf('=')
+        if ($i -gt 0) { $r[$line.Substring(0, $i)] = $line.Substring($i + 1) }
+    }
+    return $r
+}
+
+# Records the outcome in the request file; the plugin reads it on its next load.
+function Write-UpdateResult([string]$result, [string]$text) {
+    if (-not $UpdateRequest -or -not (Test-Path $UpdateRequest)) { return }
+    try {
+        $kept = @(Get-Content $UpdateRequest | Where-Object { $_ -notmatch '^Result=' -and $_ -notmatch '^ResultText=' })
+        $escaped = $text -replace '\\', '\\' -replace "`r", '\r' -replace "`n", '\n'
+        $kept += "Result=$result"
+        $kept += "ResultText=$escaped"
+        Set-Content $UpdateRequest $kept
+    }
+    catch { Write-Host "  NOTE: could not record the result in the request file ($_)." -ForegroundColor Yellow }
+}
+
+# True once the AutoCAD that asked for the update has exited; false after the timeout
+# (a cancelled save prompt leaves it open).
+function Wait-ForProcessExit([int]$processId, [int]$timeoutSec) {
+    if ($processId -le 0) { return $true }
+    $start = Get-Date
+    $hinted = $false
+    while (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
+        $waited = ((Get-Date) - $start).TotalSeconds
+        if ($waited -gt $timeoutSec) { return $false }
+        if (-not $hinted -and $waited -gt 60) {
+            Write-Host "  Still waiting. If you cancelled AutoCAD's save prompt, close this window -- nothing has been changed." -ForegroundColor Yellow
+            $hinted = $true
+        }
+        Start-Sleep -Seconds 1
+    }
+    return $true
+}
+
+# True once no AutoCAD holds the installed plugin (a second session, or 2026 and 2027
+# open together); false after the timeout.
+function Wait-PluginUnlocked([int]$timeoutSec) {
+    $start = Get-Date
+    $said = $false
+    while ((Test-PluginLocked $BundleDir) -or (Test-PluginLocked $LegacyBundleDir)) {
+        if (((Get-Date) - $start).TotalSeconds -gt $timeoutSec) { return $false }
+        if (-not $said) {
+            $titles = @(Get-Process -Name acad -ErrorAction SilentlyContinue | ForEach-Object { $_.MainWindowTitle } | Where-Object { $_ })
+            $which = if ($titles.Count -gt 0) { $titles -join '; ' } else { 'another program has it open' }
+            Write-Host "  Waiting for the other AutoCAD window(s) to close: $which" -ForegroundColor Yellow
+            $said = $true
+        }
+        Start-Sleep -Seconds 2
+    }
+    return $true
+}
+
+# Starts AutoCAD again from the request (same executable, same arguments). Never while the
+# AutoCAD that asked is still running.
+function Restart-AutoCAD {
+    if (-not $Request) { return }
+    $acadPid = 0
+    if ($Request['Pid']) { $acadPid = [int]$Request['Pid'] }
+    if ($acadPid -gt 0 -and (Get-Process -Id $acadPid -ErrorAction SilentlyContinue)) {
+        Write-Host "  AutoCAD is still open; nothing was changed." -ForegroundColor Yellow
+        return
+    }
+    $exe = $Request['Exe']
+    if (-not $exe -or -not (Test-Path $exe)) {
+        Write-Host "  Start AutoCAD yourself -- the request named no executable." -ForegroundColor Yellow
+        return
+    }
+    Write-Host "  Starting AutoCAD again..." -ForegroundColor Gray
+    try {
+        $wd = Split-Path $exe -Parent
+        if ($Request['Args']) { Start-Process -FilePath $exe -ArgumentList $Request['Args'] -WorkingDirectory $wd | Out-Null }
+        else { Start-Process -FilePath $exe -WorkingDirectory $wd | Out-Null }
+    }
+    catch { Write-Host "  Could not start AutoCAD ($_). Start it yourself." -ForegroundColor Yellow }
+}
+
+if ($Unattended) {
+    try { $Host.UI.RawUI.WindowTitle = "TaylorFab Studio Update" } catch { }
+    try {
+        $logDir = Join-Path $env:LOCALAPPDATA "TaylorFabStudio\logs"
+        New-Item -Path $logDir -ItemType Directory -Force | Out-Null
+        Start-Transcript -Path (Join-Path $logDir ("update_" + (Get-Date -Format 'yyyy-MM-dd_HHmmss') + ".txt")) | Out-Null
+    }
+    catch { Write-Host "  NOTE: no update log could be written ($_)." -ForegroundColor Yellow }
+    if ($UpdateRequest -and (Test-Path $UpdateRequest)) { $Request = Read-UpdateRequest $UpdateRequest }
+}
 
 # -- Functions ----------------------------------------------------------------
 
@@ -103,6 +228,19 @@ function Get-InstalledAutoCADVersions {
 }
 
 function Get-LatestRelease {
+    # The plugin hands over a zip it has already downloaded and checked: no API call.
+    if ($ZipPath) {
+        if (-not (Test-Path $ZipPath)) { throw "The downloaded release was not found at '$ZipPath'. Nothing was changed." }
+        $leaf = Split-Path $ZipPath -Leaf
+        $tag = if ($Request -and $Request['Tag']) { $Request['Tag'] } elseif ($leaf -match '(v\d+(\.\d+)*)') { $Matches[1] } else { 'local' }
+        return [PSCustomObject]@{
+            TagName     = $tag
+            DownloadUrl = $null
+            AssetName   = $leaf
+            LocalZip    = $ZipPath
+        }
+    }
+
     Write-Host "  Checking for latest release..." -ForegroundColor Gray
     try {
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoOwner/$RepoName/releases/latest" -UseBasicParsing
@@ -116,6 +254,7 @@ function Get-LatestRelease {
             TagName     = $release.tag_name
             DownloadUrl = $asset.browser_download_url
             AssetName   = $asset.name
+            LocalZip    = $null
         }
     }
     catch {
@@ -144,13 +283,21 @@ function Test-PluginLocked([string]$dir) {
 function Install-Plugin {
     param(
         [string]$DownloadUrl,
-        [string]$TagName
+        [string]$TagName,
+        [string]$LocalZip
     )
 
     # Refuse up front while AutoCAD holds the installed plugin: nothing is touched, the
-    # previous install keeps working, and the message says what to do.
+    # previous install keeps working, and the message says what to do. The unattended run
+    # waits instead (the AutoCAD that asked is closing; another window may still be open).
     foreach ($dir in @($BundleDir, $LegacyBundleDir)) {
         if (Test-PluginLocked $dir) {
+            if ($Unattended) {
+                if (-not (Wait-PluginUnlocked 600)) {
+                    throw "The installed plugin is still in use after 10 minutes (another AutoCAD window?). Nothing was changed."
+                }
+                break
+            }
             $acad = @(Get-Process -Name acad -ErrorAction SilentlyContinue)
             $hint = if ($acad.Count -gt 0) { "AutoCAD is running ($($acad.Count) window(s))." } else { "Another program has it open." }
             throw "The installed plugin at '$dir' is in use. $hint Close AutoCAD completely, then run the installer again."
@@ -174,8 +321,14 @@ function Install-Plugin {
     # install is not touched until the new one is complete and verified below.
     $runId = Get-Random
     $tempZip = Join-Path $env:TEMP "$PluginName-$TagName-$runId.zip"
-    Write-Host "  Downloading $TagName..." -ForegroundColor Gray
-    Invoke-WebRequest -Uri $DownloadUrl -OutFile $tempZip -UseBasicParsing
+    if ($LocalZip) {
+        Write-Host "  Using the downloaded $TagName..." -ForegroundColor Gray
+        Copy-Item $LocalZip -Destination $tempZip
+    }
+    else {
+        Write-Host "  Downloading $TagName..." -ForegroundColor Gray
+        Invoke-WebRequest -Uri $DownloadUrl -OutFile $tempZip -UseBasicParsing
+    }
 
     # Extract with retries: antivirus scanners often hold just-written files
     # briefly, which makes Expand-Archive fail spuriously
@@ -483,21 +636,34 @@ $release = Get-LatestRelease
 Write-Host "  Latest version: $($release.TagName)" -ForegroundColor Cyan
 Write-Host ""
 
-# Confirm
-Write-Host "  Install TaylorFab Studio $($release.TagName)? (Y/n) " -ForegroundColor White -NoNewline
-$key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-Write-Host $key.Character
-if ($key.Character -eq 'n' -or $key.Character -eq 'N') {
-    Write-Host "  Installation cancelled." -ForegroundColor Yellow
-    Write-Host "  Press any key to exit..." -ForegroundColor Gray
-    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-    exit 0
+if ($Unattended) {
+    # The AutoCAD that asked is closing with its own save prompts; a cancel there keeps it open.
+    $acadPid = 0
+    if ($Request -and $Request['Pid']) { $acadPid = [int]$Request['Pid'] }
+    if ($acadPid -gt 0) {
+        Write-Host "  Waiting for AutoCAD to close..." -ForegroundColor Gray
+        if (-not (Wait-ForProcessExit $acadPid 600)) {
+            throw "AutoCAD did not close (the save prompt may have been cancelled). Nothing was changed."
+        }
+    }
+}
+else {
+    # Confirm
+    Write-Host "  Install TaylorFab Studio $($release.TagName)? (Y/n) " -ForegroundColor White -NoNewline
+    $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+    Write-Host $key.Character
+    if ($key.Character -eq 'n' -or $key.Character -eq 'N') {
+        Write-Host "  Installation cancelled." -ForegroundColor Yellow
+        Write-Host "  Press any key to exit..." -ForegroundColor Gray
+        $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+        exit 0
+    }
 }
 
 Write-Host ""
 
 # Install files
-Install-Plugin -DownloadUrl $release.DownloadUrl -TagName $release.TagName
+Install-Plugin -DownloadUrl $release.DownloadUrl -TagName $release.TagName -LocalZip $release.LocalZip
 
 # Register autoload in registry for each detected AutoCAD version
 Write-Host ""
@@ -516,13 +682,28 @@ if ($passed) {
     Write-Host "  Plugin location: $BundleDir" -ForegroundColor Gray
     Write-Host "  Registered for $regCount AutoCAD version(s)" -ForegroundColor Gray
     Write-Host ""
-    Write-Host "  Next steps:" -ForegroundColor Cyan
-    Write-Host "    1. Launch (or restart) AutoCAD" -ForegroundColor White
-    Write-Host '    2. Type "TFAB" in the command line to start' -ForegroundColor White
-    Write-Host ""
+    if (-not $Unattended) {
+        Write-Host "  Next steps:" -ForegroundColor Cyan
+        Write-Host "    1. Launch (or restart) AutoCAD" -ForegroundColor White
+        Write-Host '    2. Type "TFAB" in the command line to start' -ForegroundColor White
+        Write-Host ""
+    }
 }
 else {
     Write-Host "  Installation completed with errors. Check the messages above." -ForegroundColor Red
+}
+
+if ($Unattended) {
+    if ($passed) { Write-UpdateResult 'ok' "Installed $($release.TagName)" }
+    else { Write-UpdateResult 'failed' "Installation completed with errors; see the update log" }
+    try { Stop-Transcript | Out-Null } catch { }
+    if (-not $passed) {
+        Write-Host "  Press any key to start AutoCAD again..." -ForegroundColor Gray
+        $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+    }
+    Restart-AutoCAD
+    Start-Sleep -Seconds 3
+    if ($passed) { exit 0 } else { exit 1 }
 }
 
 Write-Host "  Press any key to exit..." -ForegroundColor Gray
